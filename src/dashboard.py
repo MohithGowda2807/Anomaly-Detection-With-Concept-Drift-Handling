@@ -24,8 +24,11 @@ import src.detector as _detector_mod
 importlib.reload(_detector_mod)
 from src.config import load_config
 from src.detector import (
+    DRIFT_METHODS,
+    THRESHOLD_METHODS,
     OnlineAnomalySystem,
     StaticBaselineDetector,
+    evaluate_combination_matrix,
     evaluate_predictions,
 )
 
@@ -45,9 +48,9 @@ st.markdown(
     """
     <style>
         .block-container {
-            padding-top: 2.2rem;
+            padding-top: 2.0rem;
             padding-bottom: 3rem;
-            max-width: 1180px;
+            max-width: 1220px;
         }
         h1, h2, h3 {
             font-family: "Inter", "Segoe UI", system-ui, sans-serif;
@@ -58,7 +61,7 @@ st.markdown(
             color: #64748B;
             font-size: 0.95rem;
             margin-top: -0.5rem;
-            margin-bottom: 1.6rem;
+            margin-bottom: 1.4rem;
         }
         .summary-line {
             background: #F8FAFC;
@@ -68,6 +71,17 @@ st.markdown(
             color: #334155;
             font-size: 0.92rem;
             margin-top: 0.75rem;
+        }
+        .winner-banner {
+            background: #F0FDF4;
+            border: 1px solid #BBF7D0;
+            border-left: 4px solid #16A34A;
+            padding: 0.7rem 1rem;
+            border-radius: 0 8px 8px 0;
+            color: #14532D;
+            font-size: 0.92rem;
+            margin-top: 0.5rem;
+            margin-bottom: 1.1rem;
         }
         div[data-testid="stMetric"] {
             background-color: #FFFFFF;
@@ -87,7 +101,7 @@ st.markdown(
 
 
 # ---------------------------------------------------------------------------
-# Scenarios & Data Loading
+# Scenarios, Method Labels & Visual Palette
 # ---------------------------------------------------------------------------
 NAB_STREAMS = {
     "NAB: Ambient Temperature (7,267 pts)": ("ambient_temperature_system_failure.csv", "°F"),
@@ -95,10 +109,32 @@ NAB_STREAMS = {
     "NAB: CPU Utilization (18,050 pts)": ("cpu_utilization_asg_misconfiguration.csv", "%"),
 }
 
-DRIFT_METHOD_LABELS = {
+DRIFT_UI_OPTIONS: Dict[str, str] = {
     "ADWIN (Adaptive Windowing)": "adwin",
     "Page-Hinkley (Sequential CUSUM)": "page_hinkley",
     "KSWIN (Kolmogorov-Smirnov)": "kswin",
+    "No Drift Adaptation (Plain HST)": "none",
+}
+
+THRESHOLD_UI_OPTIONS: Dict[str, str] = {
+    "Sliding k-σ (Mean + Std)": "sliding_gaussian",
+    "EWMA (Exponential Moving)": "ewma",
+    "Robust Median + MAD": "robust_mad",
+    "POT / EVT Tail Quantile": "quantile_pot",
+}
+
+THRESHOLD_SHORT_NAMES: Dict[str, str] = {
+    "sliding_gaussian": "Sliding k-σ",
+    "ewma": "EWMA",
+    "robust_mad": "Robust MAD",
+    "quantile_pot": "POT / EVT",
+}
+
+THRESHOLD_COLORS: Dict[str, str] = {
+    "sliding_gaussian": "#2563EB",
+    "ewma": "#0D9488",
+    "robust_mad": "#16A34A",
+    "quantile_pot": "#7C3AED",
 }
 
 SCENARIOS: Dict[str, Dict[str, Any]] = {
@@ -261,18 +297,19 @@ def contiguous_spans(mask: np.ndarray, steps: np.ndarray) -> List[Tuple[int, int
 
 
 # ---------------------------------------------------------------------------
-# Prequential Evaluation & Multi-Detector Benchmark
+# Cached Prequential Stream Runner & Full Drift × Threshold Matrix Evaluator
 # ---------------------------------------------------------------------------
-@st.cache_data(show_spinner="Processing sensor stream...")
-def run_evaluation(
+@st.cache_data(show_spinner="Running active streaming detector...")
+def run_active_stream(
     df: pd.DataFrame,
     warmup: int,
     k_sigma: float,
     adwin_delta: float,
     drift_method: str,
+    threshold_method: str,
     cfg: dict,
-    _engine_version: int = 8,
-) -> Tuple[pd.DataFrame, Dict[str, Dict[str, Any]]]:
+    _engine_version: int = 10,
+) -> pd.DataFrame:
     values = df["value"].astype(float).to_numpy()
     timestamps = df["timestamp"].to_numpy()
     y_true = df["label"].astype(int).to_numpy()
@@ -281,8 +318,9 @@ def run_evaluation(
         warmup=warmup,
         k_sigma=k_sigma,
         adwin_delta=adwin_delta,
-        adaptive=True,
+        adaptive=(drift_method != "none"),
         drift_method=drift_method,
+        threshold_method=threshold_method,
         cfg=cfg,
     )
     records: List[dict] = []
@@ -306,91 +344,113 @@ def run_evaluation(
                 "latency_ms": round(res["latency_ms"], 4),
             }
         )
-    res_df = pd.DataFrame(records)
+    return pd.DataFrame(records)
 
-    def _run_online_variant(method_name: str, is_adaptive: bool) -> Tuple[np.ndarray, float, OnlineAnomalySystem]:
-        if method_name == drift_method and is_adaptive:
-            return (
-                res_df["alarm"].to_numpy(dtype=bool),
-                float(res_df["latency_ms"].mean()),
-                adaptive_sys,
-            )
-        det = OnlineAnomalySystem(
-            warmup=warmup,
-            k_sigma=k_sigma,
-            adwin_delta=adwin_delta,
-            adaptive=is_adaptive,
-            drift_method=method_name,
-            cfg=cfg,
-        )
-        t0 = time.perf_counter()
-        alarms = np.array([bool(det.step({"value": float(v)})["alarm"]) for v in values], dtype=bool)
-        lat = (time.perf_counter() - t0) * 1000.0 / max(len(values), 1)
-        return alarms, lat, det
 
-    adwin_alarms, adwin_lat, adwin_det = _run_online_variant("adwin", True)
-    ph_alarms, ph_lat, ph_det = _run_online_variant("page_hinkley", True)
-    ks_alarms, ks_lat, ks_det = _run_online_variant("kswin", True)
-    hst_alarms, hst_lat, plain_hst = _run_online_variant("none", False)
+@st.cache_data(show_spinner="Evaluating all 16 Drift × Threshold combinations...")
+def run_full_matrix_and_baselines(
+    df: pd.DataFrame,
+    warmup: int,
+    k_sigma: float,
+    adwin_delta: float,
+    cfg: dict,
+    _engine_version: int = 10,
+) -> Tuple[pd.DataFrame, Dict[str, Dict[str, Any]], np.ndarray, float]:
+    values = df["value"].astype(float).to_numpy()
+    y_true = df["label"].astype(int).to_numpy()
+
+    matrix_rows = evaluate_combination_matrix(
+        values=values,
+        y_true=y_true,
+        warmup=warmup,
+        k_sigma=k_sigma,
+        adwin_delta=adwin_delta,
+        cfg=cfg,
+        parallel=True,
+    )
+    matrix_df = pd.DataFrame(matrix_rows)
 
     iforest_base = StaticBaselineDetector(method="iforest", warmup=warmup, cfg=cfg)
     ocsvm_base = StaticBaselineDetector(method="ocsvm", warmup=warmup, cfg=cfg)
     if_detail = iforest_base.run_stream_detailed(values)
     oc_alarms, oc_lat = ocsvm_base.run_stream(values)
 
-    res_df["static_if_alarm"] = if_detail["alarms"]
-    res_df["static_if_mean"] = round(if_detail["baseline_mean"], 4)
-
-    comparison = {
-        "HST + ADWIN (Adaptive)": evaluate_predictions(adwin_alarms, y_true, adwin_lat, adwin_det),
-        "HST + Page-Hinkley (Adaptive)": evaluate_predictions(ph_alarms, y_true, ph_lat, ph_det),
-        "HST + KSWIN (Adaptive)": evaluate_predictions(ks_alarms, y_true, ks_lat, ks_det),
-        "Plain HST (No Drift Adapt)": evaluate_predictions(hst_alarms, y_true, hst_lat, plain_hst),
+    static_metrics = {
         "Static Isolation Forest": evaluate_predictions(
             if_detail["alarms"], y_true, if_detail["mean_latency_ms"], iforest_base
         ),
         "Static One-Class SVM": evaluate_predictions(oc_alarms, y_true, oc_lat, ocsvm_base),
     }
-    return res_df, comparison
+    return matrix_df, static_metrics, if_detail["alarms"], float(round(if_detail["baseline_mean"], 4))
 
 
-@st.cache_data(show_spinner="Running sensitivity sweep...")
+@st.cache_data(show_spinner="Computing threshold trajectories across techniques...")
+def run_threshold_trajectories(
+    df: pd.DataFrame,
+    warmup: int,
+    k_sigma: float,
+    adwin_delta: float,
+    drift_method: str,
+    cfg: dict,
+    _engine_version: int = 10,
+) -> Dict[str, np.ndarray]:
+    values = df["value"].astype(float).to_numpy()
+    curves: Dict[str, np.ndarray] = {}
+    for tm in THRESHOLD_METHODS:
+        det = OnlineAnomalySystem(
+            warmup=warmup,
+            k_sigma=k_sigma,
+            adwin_delta=adwin_delta,
+            adaptive=(drift_method != "none"),
+            drift_method=drift_method,
+            threshold_method=tm,
+            cfg=cfg,
+        )
+        curves[tm] = np.array([float(det.step({"value": float(v)})["threshold"]) for v in values], dtype=float)
+    return curves
+
+
+@st.cache_data(show_spinner="Running multi-technique k sensitivity sweep...")
 def run_sensitivity_sweep(
     df: pd.DataFrame,
     warmup: int,
     adwin_delta: float,
     drift_method: str,
     cfg: dict,
-    _engine_version: int = 8,
+    _engine_version: int = 10,
 ) -> pd.DataFrame:
     values = df["value"].astype(float).to_numpy()
     y_true = df["label"].astype(int).to_numpy()
     k_grid = [2.0, 2.5, 2.75, 3.0, 3.5, 4.0, 4.5]
     rows: List[Dict[str, Any]] = []
-    for k_val in k_grid:
-        det = OnlineAnomalySystem(
-            warmup=warmup,
-            k_sigma=k_val,
-            adwin_delta=adwin_delta,
-            adaptive=True,
-            drift_method=drift_method,
-            cfg=cfg,
-        )
-        t0 = time.perf_counter()
-        preds = np.array([bool(det.step({"value": float(v)})["alarm"]) for v in values], dtype=bool)
-        lat = (time.perf_counter() - t0) * 1000.0 / max(len(values), 1)
-        m = evaluate_predictions(preds, y_true, lat, det)
-        rows.append(
-            {
-                "k_sigma": k_val,
-                "F1 Score": m["F1 Score"],
-                "NAB Score": m["NAB Score"],
-                "False Alarms": m["False Alarms"],
-                "FA / 1k pts": m["FA / 1k pts"],
-                "Faults Caught": m["Faults Caught"],
-                "Mean Delay (steps)": m["Mean Delay (steps)"],
-            }
-        )
+    for tm in THRESHOLD_METHODS:
+        for k_val in k_grid:
+            det = OnlineAnomalySystem(
+                warmup=warmup,
+                k_sigma=k_val,
+                adwin_delta=adwin_delta,
+                adaptive=(drift_method != "none"),
+                drift_method=drift_method,
+                threshold_method=tm,
+                cfg=cfg,
+            )
+            t0 = time.perf_counter()
+            preds = np.array([bool(det.step({"value": float(v)})["alarm"]) for v in values], dtype=bool)
+            lat = (time.perf_counter() - t0) * 1000.0 / max(len(values), 1)
+            m = evaluate_predictions(preds, y_true, lat, det)
+            rows.append(
+                {
+                    "threshold_key": tm,
+                    "Threshold Technique": THRESHOLD_METHODS[tm],
+                    "k_sigma": k_val,
+                    "F1 Score": m["F1 Score"],
+                    "NAB Score": m["NAB Score"],
+                    "False Alarms": m["False Alarms"],
+                    "FA / 1k pts": m["FA / 1k pts"],
+                    "Faults Caught": m["Faults Caught"],
+                    "Mean Delay (steps)": m["Mean Delay (steps)"],
+                }
+            )
     return pd.DataFrame(rows)
 
 
@@ -406,7 +466,6 @@ def build_single_stream_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str)
     steps = view_df["step"].to_numpy()
     post_warmup = view_df[~view_df["warmup"]]
 
-    # Subtle warm-up shading
     w_end = int(steps[min(warmup_pts - 1, len(steps) - 1)])
     fig.add_vrect(
         x0=int(steps[0]),
@@ -420,7 +479,6 @@ def build_single_stream_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str)
         annotation_font=dict(size=11, color="#64748B"),
     )
 
-    # Subtle amber shading only on multi-step NAB failure windows
     for s0, s1 in contiguous_spans(view_df["label"].to_numpy() == 1, steps):
         if s1 > s0:
             fig.add_vrect(
@@ -432,7 +490,6 @@ def build_single_stream_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str)
                 line_width=0,
             )
 
-    # Adaptive ±2σ normal confidence envelope
     if len(post_warmup) and "baseline_std" in post_warmup.columns:
         upper = post_warmup["baseline_mean"] + 2.0 * post_warmup["baseline_std"]
         lower = post_warmup["baseline_mean"] - 2.0 * post_warmup["baseline_std"]
@@ -459,7 +516,6 @@ def build_single_stream_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str)
             )
         )
 
-    # Sensor stream
     fig.add_trace(
         go.Scatter(
             x=view_df["step"],
@@ -470,7 +526,6 @@ def build_single_stream_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str)
         )
     )
 
-    # Adaptive baseline
     if len(post_warmup):
         fig.add_trace(
             go.Scatter(
@@ -482,7 +537,6 @@ def build_single_stream_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str)
             )
         )
 
-    # True faults vs False alarms
     tp_df = view_df[view_df["alarm"] & (view_df["label"] == 1)]
     fp_df = view_df[view_df["alarm"] & (view_df["label"] == 0)]
 
@@ -507,7 +561,6 @@ def build_single_stream_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str)
             )
         )
 
-    # Spaced drift markers
     drift_steps = [int(s) for s in view_df.loc[view_df["drift"], "step"]]
     spaced_drifts: List[int] = []
     min_gap = max(15, len(view_df) // 25)
@@ -543,15 +596,203 @@ def build_single_stream_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str)
     return fig
 
 
-def build_static_vs_adaptive_chart(view_df: pd.DataFrame, warmup_pts: int, unit: str) -> go.Figure:
-    """Clean 2-panel comparison solely contrasting Adaptive vs. Static Baseline."""
+def build_combination_comparison_figure(
+    matrix_df: pd.DataFrame,
+    static_metrics: Dict[str, Dict[str, Any]],
+    metric_label: str,
+    active_drift: str,
+    active_threshold: str,
+) -> go.Figure:
+    """
+    Side-by-side multi-combination comparison graph:
+      Left:  Grouped Bar Chart across all 4 Drift Monitors × 4 Threshold Techniques (+ Static Baseline line).
+      Right: Annotated 4 × 4 Interaction Heatmap showing exact metric + Faults Caught / False Alarms per cell.
+    """
+    metric_map = {
+        "NAB Score ↑": ("NAB Score", "{:.1f}", False, [0, 108]),
+        "F1 Score ↑": ("F1 Score", "{:.3f}", False, [0, 1.12]),
+        "False Alarms ↓": ("False Alarms", "{:.0f}", True, None),
+    }
+    col_name, fmt_str, lower_is_better, y_range = metric_map[metric_label]
+
+    drift_keys = list(DRIFT_METHODS.keys())
+    drift_labels = [DRIFT_METHODS[dk] for dk in drift_keys]
+    thresh_keys = list(THRESHOLD_METHODS.keys())
+    thresh_short = [THRESHOLD_SHORT_NAMES[tk] for tk in thresh_keys]
+
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        column_widths=[0.56, 0.44],
+        horizontal_spacing=0.11,
+        subplot_titles=(
+            f"{col_name} by Drift Monitor & Threshold Technique",
+            f"4 × 4 Interaction Matrix ({col_name} & False Alarms)",
+        ),
+    )
+
+    # 1. Left Panel: Grouped Bars (4 Threshold Techniques across 4 Drift Settings)
+    for tk in thresh_keys:
+        sub = matrix_df[matrix_df["threshold_key"] == tk].set_index("drift_key").reindex(drift_keys)
+        y_vals = sub[col_name].astype(float).tolist()
+        bar_texts = [fmt_str.format(v) for v in y_vals]
+        border_widths = [2.4 if (tk == active_threshold and dk == active_drift) else 0.0 for dk in drift_keys]
+        border_colors = ["#0F172A" if (tk == active_threshold and dk == active_drift) else THRESHOLD_COLORS[tk] for dk in drift_keys]
+        custom_hover = [
+            f"<b>{DRIFT_METHODS[dk]} + {THRESHOLD_METHODS[tk]}</b><br>"
+            f"Faults Caught: {sub.loc[dk, 'Faults Caught']}<br>"
+            f"False Alarms: {int(sub.loc[dk, 'False Alarms'])}<br>"
+            f"F1 Score: {sub.loc[dk, 'F1 Score']:.3f}<br>"
+            f"NAB Score: {sub.loc[dk, 'NAB Score']:.1f}"
+            for dk in drift_keys
+        ]
+        fig.add_trace(
+            go.Bar(
+                x=drift_labels,
+                y=y_vals,
+                name=THRESHOLD_METHODS[tk],
+                marker=dict(
+                    color=THRESHOLD_COLORS[tk],
+                    line=dict(color=border_colors, width=border_widths),
+                ),
+                text=bar_texts,
+                textposition="outside",
+                textfont=dict(size=10.5, color="#334155"),
+                hovertemplate="%{customdata}<extra></extra>",
+                customdata=custom_hover,
+                cliponaxis=False,
+            ),
+            row=1,
+            col=1,
+        )
+
+    # Static Isolation Forest reference line on Grouped Bar Chart
+    stat_if_val = float(static_metrics["Static Isolation Forest"][col_name])
+    if y_range is None:
+        max_bar = max(float(matrix_df[col_name].max()), stat_if_val, 1.0)
+        y_range = [0, max_bar * 1.18]
+    fig.add_hline(
+        y=stat_if_val,
+        line_width=1.8,
+        line_dash="dash",
+        line_color="#EF4444",
+        annotation_text=f"Static iForest ({fmt_str.format(stat_if_val)})",
+        annotation_position="top right",
+        annotation_font=dict(size=11, color="#DC2626"),
+        row=1,
+        col=1,
+    )
+
+    # 2. Right Panel: 4 × 4 Annotated Heatmap
+    z_mat = np.zeros((len(drift_keys), len(thresh_keys)), dtype=float)
+    hover_mat: List[List[str]] = []
+    for r_i, dk in enumerate(drift_keys):
+        h_row: List[str] = []
+        for c_i, tk in enumerate(thresh_keys):
+            row_data = matrix_df[
+                (matrix_df["drift_key"] == dk) & (matrix_df["threshold_key"] == tk)
+            ].iloc[0]
+            z_mat[r_i, c_i] = float(row_data[col_name])
+            h_row.append(
+                f"<b>{DRIFT_METHODS[dk]} + {THRESHOLD_METHODS[tk]}</b><br>"
+                f"{col_name}: <b>{fmt_str.format(float(row_data[col_name]))}</b><br>"
+                f"Faults Caught: {row_data['Faults Caught']} | False Alarms: {int(row_data['False Alarms'])}<br>"
+                f"F1: {row_data['F1 Score']:.3f} | NAB: {row_data['NAB Score']:.1f}"
+            )
+        hover_mat.append(h_row)
+
+    # Green = Better colorscale (reversed automatically when lower_is_better)
+    good_high_scale = [
+        [0.0, "#FEE2E2"],
+        [0.35, "#FEF3C7"],
+        [0.70, "#DCFCE7"],
+        [1.0, "#16A34A"],
+    ]
+    good_low_scale = [
+        [0.0, "#16A34A"],
+        [0.30, "#DCFCE7"],
+        [0.65, "#FEF3C7"],
+        [1.0, "#FEE2E2"],
+    ]
+    cscale = good_low_scale if lower_is_better else good_high_scale
+
+    fig.add_trace(
+        go.Heatmap(
+            z=z_mat,
+            x=thresh_short,
+            y=drift_labels,
+            colorscale=cscale,
+            showscale=False,
+            xgap=3,
+            ygap=3,
+            hoverinfo="text",
+            text=hover_mat,
+        ),
+        row=1,
+        col=2,
+    )
+
+    z_min, z_max = float(z_mat.min()), float(z_mat.max())
+    z_span = max(z_max - z_min, 1e-6)
+    for r_i, dk in enumerate(drift_keys):
+        for c_i, tk in enumerate(thresh_keys):
+            row_data = matrix_df[
+                (matrix_df["drift_key"] == dk) & (matrix_df["threshold_key"] == tk)
+            ].iloc[0]
+            val = float(row_data[col_name])
+            norm_v = (val - z_min) / z_span
+            goodness = (1.0 - norm_v) if lower_is_better else norm_v
+            txt_color = "#FFFFFF" if goodness > 0.78 else "#0F172A"
+            is_sel = (dk == active_drift) and (tk == active_threshold)
+            caught_str = str(row_data["Faults Caught"])
+            fp_cnt = int(row_data["False Alarms"])
+            sub_line = (
+                f"{caught_str} caught" if col_name == "False Alarms" and caught_str != "—"
+                else f"{fp_cnt} FP"
+            )
+            marker_prefix = "★ " if is_sel else ""
+            fig.add_annotation(
+                x=thresh_short[c_i],
+                y=drift_labels[r_i],
+                text=f"<b>{marker_prefix}{fmt_str.format(val)}</b><br><span style='font-size:10px'>{sub_line}</span>",
+                showarrow=False,
+                font=dict(size=11.5, color=txt_color),
+                xref="x2",
+                yref="y2",
+            )
+
+    fig.update_layout(
+        barmode="group",
+        bargap=0.22,
+        bargroupgap=0.08,
+        height=415,
+        margin=dict(l=10, r=10, t=58, b=20),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        font=dict(family="Inter, Segoe UI, sans-serif", size=12, color="#334155"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.11, xanchor="left", x=0.0),
+    )
+    fig.update_xaxes(title_text="Concept Drift Detector", showgrid=False, linecolor="#E2E8F0", row=1, col=1)
+    fig.update_yaxes(title_text=col_name, range=y_range, showgrid=True, gridcolor="#F1F5F9", linecolor="#E2E8F0", row=1, col=1)
+    fig.update_xaxes(title_text="Threshold Updation Technique", side="bottom", showgrid=False, row=1, col=2)
+    fig.update_yaxes(autorange="reversed", showgrid=False, row=1, col=2)
+    return fig
+
+
+def build_static_vs_adaptive_chart(
+    view_df: pd.DataFrame,
+    warmup_pts: int,
+    unit: str,
+    active_combo_title: str,
+) -> go.Figure:
+    """Clean 2-panel comparison contrasting the selected Adaptive Combination vs. Static Baseline."""
     fig = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
         vertical_spacing=0.14,
         subplot_titles=(
-            "Adaptive Detector (Streaming HST + Drift Monitor) — Baseline Tracks Drift",
+            f"Selected Detector ({active_combo_title}) — Baseline & Threshold Track Stream",
             "Static Detector (Isolation Forest) — Frozen Baseline Causes False-Alarm Flood",
         ),
     )
@@ -559,7 +800,6 @@ def build_static_vs_adaptive_chart(view_df: pd.DataFrame, warmup_pts: int, unit:
     w_end = int(view_df["step"].iloc[min(warmup_pts - 1, len(view_df) - 1)])
     fig.add_vrect(x0=0, x1=w_end, fillcolor="#F1F5F9", opacity=0.8, layer="below", line_width=0, row="all", col=1)
 
-    # Top: Adaptive
     fig.add_trace(
         go.Scatter(x=view_df["step"], y=view_df["value"], mode="lines", name="Sensor", line=dict(color="#1E293B", width=1.7)),
         row=1, col=1,
@@ -582,7 +822,6 @@ def build_static_vs_adaptive_chart(view_df: pd.DataFrame, warmup_pts: int, unit:
             row=1, col=1,
         )
 
-    # Bottom: Static
     fig.add_trace(
         go.Scatter(x=view_df["step"], y=view_df["value"], mode="lines", showlegend=False, line=dict(color="#475569", width=1.6)),
         row=2, col=1,
@@ -606,7 +845,7 @@ def build_static_vs_adaptive_chart(view_df: pd.DataFrame, warmup_pts: int, unit:
         )
 
     fig.update_layout(
-        height=490,
+        height=470,
         margin=dict(l=10, r=10, t=45, b=20),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
@@ -620,8 +859,14 @@ def build_static_vs_adaptive_chart(view_df: pd.DataFrame, warmup_pts: int, unit:
     return fig
 
 
-def build_score_chart(view_df: pd.DataFrame, warmup_pts: int, show_components: bool = False) -> go.Figure:
-    """Dedicated Anomaly Score vs. Threshold chart for Tab 3 (with optional HST/Z decomposition)."""
+def build_score_chart(
+    view_df: pd.DataFrame,
+    warmup_pts: int,
+    active_threshold_method: str,
+    show_components: bool = False,
+    all_threshold_curves: Dict[str, np.ndarray] | None = None,
+) -> go.Figure:
+    """Dedicated Anomaly Score vs. Threshold chart for Tab 3 (with optional multi-threshold overlay)."""
     fig = go.Figure()
     post_warmup = view_df[~view_df["warmup"]]
     w_end = int(view_df["step"].iloc[min(warmup_pts - 1, len(view_df) - 1)])
@@ -643,7 +888,7 @@ def build_score_chart(view_df: pd.DataFrame, warmup_pts: int, show_components: b
                 y=view_df["z_score"],
                 mode="lines",
                 name="Z-Deviation Component",
-                line=dict(color="#8B5CF6", width=1.2, dash="dot"),
+                line=dict(color="#A855F7", width=1.2, dash="dot"),
             )
         )
 
@@ -653,19 +898,39 @@ def build_score_chart(view_df: pd.DataFrame, warmup_pts: int, show_components: b
             y=view_df["score"],
             mode="lines",
             name="Composite Score (sₜ)",
-            line=dict(color="#2563EB", width=1.9),
+            line=dict(color="#334155", width=1.7),
         )
     )
-    if len(post_warmup):
+
+    if all_threshold_curves is not None and len(post_warmup):
+        post_idx = post_warmup.index.to_numpy()
+        for tm, curve in all_threshold_curves.items():
+            is_active = tm == active_threshold_method
+            fig.add_trace(
+                go.Scatter(
+                    x=post_warmup["step"],
+                    y=np.round(curve[post_idx], 4),
+                    mode="lines",
+                    name=f"{THRESHOLD_SHORT_NAMES[tm]} {'(Active)' if is_active else ''}".strip(),
+                    line=dict(
+                        color=THRESHOLD_COLORS[tm],
+                        width=2.5 if is_active else 1.5,
+                        dash="solid" if is_active else "dash",
+                    ),
+                    opacity=1.0 if is_active else 0.78,
+                )
+            )
+    elif len(post_warmup):
         fig.add_trace(
             go.Scatter(
                 x=post_warmup["step"],
                 y=post_warmup["threshold"],
                 mode="lines",
-                name="Adaptive Threshold (μ + k·σ)",
-                line=dict(color="#D97706", width=2.1, dash="dash"),
+                name=f"Threshold ({THRESHOLD_METHODS[active_threshold_method]})",
+                line=dict(color="#D97706", width=2.2, dash="dash"),
             )
         )
+
     alarms = view_df[view_df["alarm"]]
     if len(alarms):
         fig.add_trace(
@@ -678,7 +943,7 @@ def build_score_chart(view_df: pd.DataFrame, warmup_pts: int, show_components: b
             )
         )
     fig.update_layout(
-        height=340,
+        height=355,
         margin=dict(l=10, r=10, t=30, b=20),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
@@ -691,88 +956,110 @@ def build_score_chart(view_df: pd.DataFrame, warmup_pts: int, show_components: b
 
 
 def build_sensitivity_chart(sweep_df: pd.DataFrame) -> go.Figure:
-    """Dual-axis sensitivity curve showing F1 / NAB score vs. False Alarms across k_sigma."""
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_trace(
-        go.Scatter(
-            x=sweep_df["k_sigma"],
-            y=sweep_df["F1 Score"],
-            mode="lines+markers",
-            name="Window-Adjusted F1",
-            line=dict(color="#16A34A", width=2.4),
-            marker=dict(size=8),
+    """Clean 2-panel k sensitivity comparison across all 4 Threshold Updation Techniques."""
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        horizontal_spacing=0.10,
+        subplot_titles=(
+            "Window-Adjusted F1 Across Sensitivity Multiplier (k)",
+            "False Alarms Across Sensitivity Multiplier (k)",
         ),
-        secondary_y=False,
     )
-    fig.add_trace(
-        go.Scatter(
-            x=sweep_df["k_sigma"],
-            y=sweep_df["NAB Score"] / 100.0,
-            mode="lines+markers",
-            name="NAB Score (÷100)",
-            line=dict(color="#2563EB", width=2.0, dash="dash"),
-            marker=dict(size=7),
-        ),
-        secondary_y=False,
-    )
-    fig.add_trace(
-        go.Bar(
-            x=sweep_df["k_sigma"],
-            y=sweep_df["False Alarms"],
-            name="False Alarms",
-            marker_color="rgba(239, 68, 68, 0.28)",
-            width=0.16,
-        ),
-        secondary_y=True,
-    )
+    for tm in THRESHOLD_METHODS:
+        sub = sweep_df[sweep_df["threshold_key"] == tm]
+        fig.add_trace(
+            go.Scatter(
+                x=sub["k_sigma"],
+                y=sub["F1 Score"],
+                mode="lines+markers",
+                name=THRESHOLD_METHODS[tm],
+                line=dict(color=THRESHOLD_COLORS[tm], width=2.2),
+                marker=dict(size=7),
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=sub["k_sigma"],
+                y=sub["False Alarms"],
+                mode="lines+markers",
+                name=THRESHOLD_METHODS[tm],
+                showlegend=False,
+                line=dict(color=THRESHOLD_COLORS[tm], width=2.2, dash="dot"),
+                marker=dict(size=7),
+            ),
+            row=1,
+            col=2,
+        )
+
     fig.update_layout(
-        height=300,
-        margin=dict(l=10, r=10, t=30, b=15),
+        height=320,
+        margin=dict(l=10, r=10, t=55, b=15),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0),
+        legend=dict(orientation="h", yanchor="bottom", y=1.12, xanchor="left", x=0.0),
         hovermode="x unified",
-        xaxis=dict(title="Threshold Multiplier (k_sigma)", showgrid=True, gridcolor="#F1F5F9"),
     )
-    fig.update_yaxes(title_text="F1 / Normalized NAB [0–1]", range=[0, 1.05], showgrid=True, gridcolor="#F1F5F9", secondary_y=False)
-    fig.update_yaxes(title_text="False Alarms (count)", showgrid=False, secondary_y=True)
+    fig.update_xaxes(title_text="Sensitivity Multiplier (k)", showgrid=True, gridcolor="#F1F5F9", row=1, col=1)
+    fig.update_xaxes(title_text="Sensitivity Multiplier (k)", showgrid=True, gridcolor="#F1F5F9", row=1, col=2)
+    fig.update_yaxes(title_text="Window-Adjusted F1 [0–1]", range=[0, 1.05], showgrid=True, gridcolor="#F1F5F9", row=1, col=1)
+    fig.update_yaxes(title_text="False Alarms (count)", showgrid=True, gridcolor="#F1F5F9", row=1, col=2)
     return fig
 
 
+def pick_best_combination(matrix_df: pd.DataFrame) -> pd.Series:
+    """Rank combinations by Recall (faults caught), then NAB Score, then F1 Score, then fewest False Alarms."""
+    ranked = matrix_df.sort_values(
+        by=["Recall", "NAB Score", "F1 Score", "False Alarms"],
+        ascending=[False, False, False, True],
+    )
+    return ranked.iloc[0]
+
+
 # ---------------------------------------------------------------------------
-# Clean Header + Single Control Row
+# Clean Header + Primary Selector Strip (Scenario, Drift, Threshold, Replay)
 # ---------------------------------------------------------------------------
 st.markdown("## Drift-Adaptive Streaming Anomaly Detection")
 st.markdown(
-    '<div class="app-subtitle">Online Half-Space Trees + Drift Adaptation (ADWIN / Page-Hinkley / KSWIN) &nbsp;•&nbsp; AIML Lab (IS353IA), RVCE</div>',
+    '<div class="app-subtitle">Online Half-Space Trees &nbsp;•&nbsp; Interchangeable Drift Monitors × Threshold Updation Strategies &nbsp;•&nbsp; AIML Lab (IS353IA), RVCE</div>',
     unsafe_allow_html=True,
 )
 
-top_c1, top_c2 = st.columns([3.5, 1.0])
-with top_c1:
+ctrl_c1, ctrl_c2, ctrl_c3, ctrl_c4 = st.columns([1.85, 1.35, 1.45, 0.78])
+with ctrl_c1:
     selected_scenario = st.selectbox(
-        "Scenario",
+        "Stream Scenario",
         options=list(SCENARIOS.keys()),
         index=0,
-        label_visibility="collapsed",
     )
-with top_c2:
+with ctrl_c2:
+    drift_label = st.selectbox(
+        "Concept Drift Detection",
+        options=list(DRIFT_UI_OPTIONS.keys()),
+        index=0,
+    )
+    drift_method = DRIFT_UI_OPTIONS[drift_label]
+with ctrl_c3:
+    threshold_label = st.selectbox(
+        "Threshold Updation Technique",
+        options=list(THRESHOLD_UI_OPTIONS.keys()),
+        index=0,
+    )
+    threshold_method = THRESHOLD_UI_OPTIONS[threshold_label]
+with ctrl_c4:
+    st.markdown("<div style='height: 1.72rem'></div>", unsafe_allow_html=True)
     play_clicked = st.button("▶ Replay Live", width="stretch")
 
 preset = SCENARIOS[selected_scenario]
 
 
 # ---------------------------------------------------------------------------
-# Tucked-Away Sidebar (Advanced Parameters & Custom Dataset Only)
+# Tucked-Away Sidebar (Hyperparameter Overrides & Custom Drift Injection)
 # ---------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("### Advanced Settings")
-    drift_label = st.selectbox(
-        "Drift Monitor Algorithm",
-        options=list(DRIFT_METHOD_LABELS.keys()),
-        index=0,
-    )
-    drift_method = DRIFT_METHOD_LABELS[drift_label]
+    st.markdown("### Hyperparameter Settings")
 
     if selected_scenario == "Custom Dataset / Inject Drift":
         custom_choice = st.selectbox(
@@ -812,7 +1099,7 @@ with st.sidebar:
         key=f"w_{selected_scenario}",
     )
     k_sigma = st.slider(
-        "Threshold Multiplier (k)",
+        "Sensitivity Multiplier (k)",
         1.5,
         6.0,
         float(preset["k_sigma"]),
@@ -850,26 +1137,37 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Run Detector
+# Run Active Detector + Full 16-Combination Matrix
 # ---------------------------------------------------------------------------
-results_df, model_comparison = run_evaluation(
+results_df = run_active_stream(
     stream_df,
     warmup=warmup_pts,
     k_sigma=k_sigma,
     adwin_delta=adwin_delta,
     drift_method=drift_method,
+    threshold_method=threshold_method,
     cfg=CFG,
 )
 
-active_key = {
-    "adwin": "HST + ADWIN (Adaptive)",
-    "page_hinkley": "HST + Page-Hinkley (Adaptive)",
-    "kswin": "HST + KSWIN (Adaptive)",
-}.get(drift_method, "HST + ADWIN (Adaptive)")
+matrix_df, static_metrics, static_if_alarms, static_if_mean = run_full_matrix_and_baselines(
+    stream_df,
+    warmup=warmup_pts,
+    k_sigma=k_sigma,
+    adwin_delta=adwin_delta,
+    cfg=CFG,
+)
 
-adap_m = model_comparison[active_key]
-stat_m = model_comparison["Static Isolation Forest"]
-adap_fp = int(adap_m["False Alarms"])
+results_df = results_df.copy()
+results_df["static_if_alarm"] = static_if_alarms
+results_df["static_if_mean"] = static_if_mean
+
+active_row = matrix_df[
+    (matrix_df["drift_key"] == drift_method) & (matrix_df["threshold_key"] == threshold_method)
+].iloc[0]
+active_combo_name = str(active_row["Combination"])
+stat_m = static_metrics["Static Isolation Forest"]
+
+adap_fp = int(active_row["False Alarms"])
 stat_fp = int(stat_m["False Alarms"])
 n_drifts = int(results_df["drift"].sum())
 gt_windows = contiguous_spans(results_df["label"].to_numpy() == 1, results_df["step"].to_numpy())
@@ -877,12 +1175,12 @@ caught_windows = sum(1 for (s0, s1) in gt_windows if bool(results_df.loc[s0:s1, 
 
 
 # ---------------------------------------------------------------------------
-# 3 Clean Top-Level Tabs (One Idea Per Screen — Zero Clutter)
+# 3 Clean Top-Level Tabs
 # ---------------------------------------------------------------------------
 tab_stream, tab_compare, tab_details = st.tabs(
     [
         "Stream Detection",
-        "Adaptive vs. Static & Ablations",
+        "Drift × Threshold Comparison",
         "Scores & Event Log",
     ]
 )
@@ -902,9 +1200,9 @@ with tab_stream:
     )
     m3.metric(
         "NAB Benchmark Score",
-        f"{adap_m['NAB Score']:.1f} / 100",
-        delta=f"+{adap_m['NAB Score'] - stat_m['NAB Score']:.1f} vs Static"
-        if adap_m["NAB Score"] != stat_m["NAB Score"]
+        f"{float(active_row['NAB Score']):.1f} / 100",
+        delta=f"{float(active_row['NAB Score']) - float(stat_m['NAB Score']):+.1f} vs Static"
+        if float(active_row["NAB Score"]) != float(stat_m["NAB Score"])
         else None,
     )
     m4.metric("Drift Adaptations", f"{n_drifts}")
@@ -926,36 +1224,123 @@ with tab_stream:
         )
 
     st.markdown(
-        f'<div class="summary-line"><b>{selected_scenario} ({active_key}):</b> {preset["desc"]} '
+        f'<div class="summary-line"><b>{selected_scenario} — {active_combo_name}:</b> {preset["desc"]} '
         f'Static Isolation Forest raised <b>{stat_fp}</b> false alarms (NAB: <b>{stat_m["NAB Score"]:.1f}</b>) vs. '
-        f'<b>{adap_fp}</b> false alarms (NAB: <b>{adap_m["NAB Score"]:.1f}</b>, F1: <b>{adap_m["F1 Score"]:.3f}</b>) with adaptive streaming detection.</div>',
+        f'<b>{adap_fp}</b> false alarms (NAB: <b>{float(active_row["NAB Score"]):.1f}</b>, F1: <b>{float(active_row["F1 Score"]):.3f}</b>) with <b>{active_combo_name}</b>.</div>',
         unsafe_allow_html=True,
     )
 
 with tab_compare:
     st.write("")
-    st.plotly_chart(build_static_vs_adaptive_chart(results_df, warmup_pts, unit), width="stretch")
+    hdr_left, hdr_right = st.columns([2.4, 1.3])
+    with hdr_left:
+        st.markdown("#### All Combinations: Concept Drift Detection × Threshold Updation")
+    with hdr_right:
+        default_metric_idx = 0 if gt_windows else 2
+        selected_metric = st.radio(
+            "Comparison Metric",
+            options=["NAB Score ↑", "F1 Score ↑", "False Alarms ↓"],
+            index=default_metric_idx,
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+
+    st.plotly_chart(
+        build_combination_comparison_figure(
+            matrix_df=matrix_df,
+            static_metrics=static_metrics,
+            metric_label=selected_metric,
+            active_drift=drift_method,
+            active_threshold=threshold_method,
+        ),
+        width="stretch",
+    )
+
+    best_combo = pick_best_combination(matrix_df)
+    st.markdown(
+        f'<div class="winner-banner">🏆 <b>Top Combination on {selected_scenario}:</b> '
+        f'<b>{best_combo["Combination"]}</b> &nbsp;—&nbsp; '
+        f'Faults Caught: <b>{best_combo["Faults Caught"]}</b> &nbsp;|&nbsp; '
+        f'False Alarms: <b>{int(best_combo["False Alarms"])}</b> &nbsp;|&nbsp; '
+        f'F1 Score: <b>{float(best_combo["F1 Score"]):.3f}</b> &nbsp;|&nbsp; '
+        f'NAB Score: <b>{float(best_combo["NAB Score"]):.1f}</b> '
+        f'<i>(★ marks your currently selected combination above)</i></div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("#### Selected Combination vs. Static Baseline Trajectory")
+    st.plotly_chart(
+        build_static_vs_adaptive_chart(results_df, warmup_pts, unit, active_combo_name),
+        width="stretch",
+    )
 
     st.write("")
-    st.markdown("#### Multi-Detector & Drift-Adaptation Benchmark")
-    comp_df = pd.DataFrame.from_dict(model_comparison, orient="index").reset_index().rename(columns={"index": "Detector"})
-    st.dataframe(comp_df, width="stretch", hide_index=True)
+    st.markdown("#### Complete Benchmark Table (16 Streaming Combinations + 2 Offline Baselines)")
+    display_cols = [
+        "Drift Monitor",
+        "Threshold Technique",
+        "Faults Caught",
+        "False Alarms",
+        "FA / 1k pts",
+        "Precision",
+        "Recall",
+        "F1 Score",
+        "NAB Score",
+        "Mean Delay (steps)",
+        "Latency (ms)",
+        "Memory (KB)",
+    ]
+    baseline_rows_df = pd.DataFrame(
+        [
+            {
+                "Drift Monitor": "Offline Static",
+                "Threshold Technique": name,
+                **metrics,
+            }
+            for name, metrics in static_metrics.items()
+        ]
+    )
+    full_table = pd.concat([matrix_df[display_cols], baseline_rows_df[display_cols]], ignore_index=True)
+    st.dataframe(full_table, width="stretch", hide_index=True)
 
-    with st.expander("Threshold Sensitivity & Ablation Analysis (k_sigma Sweep)", expanded=False):
+    with st.expander("Sensitivity Sweep Across k (All 4 Threshold Techniques)", expanded=False):
         sweep_df = run_sensitivity_sweep(
             stream_df, warmup=warmup_pts, adwin_delta=adwin_delta, drift_method=drift_method, cfg=CFG
         )
         st.plotly_chart(build_sensitivity_chart(sweep_df), width="stretch")
-        st.dataframe(sweep_df, width="stretch", hide_index=True)
+        st.dataframe(
+            sweep_df.drop(columns=["threshold_key"]),
+            width="stretch",
+            hide_index=True,
+        )
 
 with tab_details:
     st.write("")
-    hdr_c1, hdr_c2 = st.columns([3.0, 1.2])
+    hdr_c1, hdr_c2, hdr_c3 = st.columns([2.2, 1.3, 1.1])
     with hdr_c1:
         st.markdown("#### Anomaly Score vs. Adaptive Threshold")
     with hdr_c2:
-        show_parts = st.checkbox("Show HST & Z-Score Components", value=False)
-    st.plotly_chart(build_score_chart(results_df, warmup_pts, show_components=show_parts), width="stretch")
+        compare_all_thr = st.checkbox("Overlay All 4 Threshold Techniques", value=False)
+    with hdr_c3:
+        show_parts = st.checkbox("Show HST & Z Components", value=False)
+
+    overlay_curves = (
+        run_threshold_trajectories(
+            stream_df, warmup=warmup_pts, k_sigma=k_sigma, adwin_delta=adwin_delta, drift_method=drift_method, cfg=CFG
+        )
+        if compare_all_thr
+        else None
+    )
+    st.plotly_chart(
+        build_score_chart(
+            results_df,
+            warmup_pts,
+            active_threshold_method=threshold_method,
+            show_components=show_parts,
+            all_threshold_curves=overlay_curves,
+        ),
+        width="stretch",
+    )
 
     st.write("")
     ev_c1, ev_c2 = st.columns([3.2, 1.0])
@@ -965,7 +1350,7 @@ with tab_details:
         st.download_button(
             "⬇ Export Telemetry CSV",
             data=results_df.to_csv(index=False).encode("utf-8"),
-            file_name=f"telemetry_results_{selected_scenario.lower().replace(' ', '_')}.csv",
+            file_name=f"telemetry_{drift_method}_{threshold_method}_{selected_scenario.lower().replace(' ', '_')}.csv",
             mime="text/csv",
             width="stretch",
         )

@@ -1,14 +1,12 @@
 """
-Reproducible CLI Benchmark Runner for NAB & Synthetic Drift Streams.
+Reproducible CLI Benchmark Runner across NAB Streams & All Drift × Threshold Combinations.
 Usage: python scripts/run_benchmark.py
 """
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -17,8 +15,10 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.config import load_config
 from src.detector import (
-    OnlineAnomalySystem,
+    DRIFT_METHODS,
+    THRESHOLD_METHODS,
     StaticBaselineDetector,
+    evaluate_combination_matrix,
     evaluate_predictions,
 )
 
@@ -38,31 +38,22 @@ def main() -> None:
         values = df["value"].astype(float).to_numpy()
         y_true = df["label"].astype(int).to_numpy()
 
-        print(f"\n{'=' * 78}")
-        print(f"Stream: {title} ({fname}) | N = {len(values):,} | Warm-up = {warmup} | k = {k_sigma}")
-        print(f"{'=' * 78}")
+        print(f"\n{'=' * 96}")
+        print(f"Stream: {title} ({fname}) | N = {len(values):,} | Warm-up = {warmup} | k = {k_sigma} | delta = {delta}")
+        print(f"{'=' * 96}")
 
-        rows = []
-        for name, dm, is_adap in [
-            ("HST + ADWIN (Adaptive)", "adwin", True),
-            ("HST + Page-Hinkley (Adaptive)", "page_hinkley", True),
-            ("HST + KSWIN (Adaptive)", "kswin", True),
-            ("Plain HST (No Drift Adapt)", "none", False),
-        ]:
-            det = OnlineAnomalySystem(
-                warmup=warmup,
-                k_sigma=k_sigma,
-                adwin_delta=delta,
-                adaptive=is_adap,
-                drift_method=dm,
-                cfg=cfg,
-            )
-            t0 = time.perf_counter()
-            preds = np.array([bool(det.step({"value": float(v)})["alarm"]) for v in values], dtype=bool)
-            lat = (time.perf_counter() - t0) * 1000.0 / max(len(values), 1)
-            m = evaluate_predictions(preds, y_true, lat, det)
-            rows.append({"Detector": name, **m})
+        matrix_rows = evaluate_combination_matrix(
+            values=values,
+            y_true=y_true,
+            warmup=warmup,
+            k_sigma=k_sigma,
+            adwin_delta=delta,
+            cfg=cfg,
+            parallel=True,
+        )
+        matrix_df = pd.DataFrame(matrix_rows)
 
+        baseline_rows = []
         for name, method in [
             ("Static Isolation Forest", "iforest"),
             ("Static One-Class SVM", "ocsvm"),
@@ -70,10 +61,44 @@ def main() -> None:
             sb = StaticBaselineDetector(method=method, warmup=warmup, cfg=cfg)
             preds, lat = sb.run_stream(values)
             m = evaluate_predictions(preds, y_true, lat, sb)
-            rows.append({"Detector": name, **m})
+            baseline_rows.append(
+                {
+                    "Drift Monitor": "Offline Static",
+                    "Threshold Technique": name,
+                    **m,
+                }
+            )
 
-        res_table = pd.DataFrame(rows)
+        cols = [
+            "Drift Monitor",
+            "Threshold Technique",
+            "Faults Caught",
+            "False Alarms",
+            "FA / 1k pts",
+            "Precision",
+            "Recall",
+            "F1 Score",
+            "NAB Score",
+            "Mean Delay (steps)",
+            "Latency (ms)",
+            "Memory (KB)",
+        ]
+        res_table = pd.concat([matrix_df[cols], pd.DataFrame(baseline_rows)[cols]], ignore_index=True)
         print(res_table.to_string(index=False))
+
+        # Compact 4 x 4 Drift x Threshold pivot (F1 / NAB / FP)
+        pivot = matrix_df.copy()
+        pivot["Cell"] = pivot.apply(
+            lambda r: f"F1={r['F1 Score']:.3f} | NAB={r['NAB Score']:4.1f} ({int(r['False Alarms'])} FP)",
+            axis=1,
+        )
+        grid = pivot.pivot(index="Drift Monitor", columns="Threshold Technique", values="Cell")
+        grid = grid.reindex(
+            index=[DRIFT_METHODS[k] for k in DRIFT_METHODS],
+            columns=[THRESHOLD_METHODS[k] for k in THRESHOLD_METHODS],
+        )
+        print("\n--- 4 x 4 Drift × Threshold Summary Grid ---")
+        print(grid.to_string())
 
 
 if __name__ == "__main__":

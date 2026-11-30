@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import math
+import multiprocessing as mp
 import pickle
 import time
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -113,6 +115,8 @@ class NativeHalfSpaceTrees:
         self.r_leaf: Optional[np.ndarray] = None
         self.l_leaf: Optional[np.ndarray] = None
         self._tree_rows = np.arange(n_trees, dtype=np.int32)
+        self._cached_x: Optional[Dict[str, float]] = None
+        self._cached_leaves: Optional[np.ndarray] = None
 
     def _build_recursive(
         self,
@@ -163,7 +167,11 @@ class NativeHalfSpaceTrees:
             self._build_recursive(t, 0, n_feat, list(work_ranges), 0)
 
     def _leaf_indices(self, x: Dict[str, float]) -> np.ndarray:
-        vals_arr = np.asarray([float(x.get(f, 0.0)) for f in self.features], dtype=np.float32)
+        if len(self.features) == 2:
+            f0, f1 = self.features[0], self.features[1]
+            vals_arr = np.array([float(x.get(f0, 0.0)), float(x.get(f1, 0.0))], dtype=np.float32)
+        else:
+            vals_arr = np.asarray([float(x.get(f, 0.0)) for f in self.features], dtype=np.float32)
         n_internal = (1 << self.height) - 1
         node = np.zeros(self.n_trees, dtype=np.int32)
         for _ in range(self.height):
@@ -177,6 +185,8 @@ class NativeHalfSpaceTrees:
         if self.feat_idx is None:
             return 0.5
         leaves = self._leaf_indices(x)
+        self._cached_x = x
+        self._cached_leaves = leaves
         masses = (
             self.r_leaf[self._tree_rows, leaves]
             if self._samples_seen >= self.window_size
@@ -190,7 +200,13 @@ class NativeHalfSpaceTrees:
         """Update latest window mass and pivot windows every `window_size` readings."""
         if self.feat_idx is None:
             self._init_trees(x)
-        leaves = self._leaf_indices(x)
+            leaves = self._leaf_indices(x)
+        elif x is self._cached_x and self._cached_leaves is not None:
+            leaves = self._cached_leaves
+        else:
+            leaves = self._leaf_indices(x)
+        self._cached_x = None
+        self._cached_leaves = None
         self.l_leaf[self._tree_rows, leaves] += 1
         self._samples_seen += 1
         if self._samples_seen % self.window_size == 0:
@@ -384,6 +400,122 @@ class NativeKSWIN:
         return self.change_detected
 
 
+THRESHOLD_METHODS: Dict[str, str] = {
+    "sliding_gaussian": "Sliding k-σ (Mean + Std)",
+    "ewma": "EWMA (Exponential Moving)",
+    "robust_mad": "Robust Median + MAD",
+    "quantile_pot": "POT / EVT Tail Quantile",
+}
+
+DRIFT_METHODS: Dict[str, str] = {
+    "adwin": "ADWIN",
+    "page_hinkley": "Page-Hinkley",
+    "kswin": "KSWIN",
+    "none": "No Drift Adapt",
+}
+
+_THRESHOLD_METHOD_ALIASES: Dict[str, str] = {
+    "sliding_gaussian": "sliding_gaussian",
+    "gaussian": "sliding_gaussian",
+    "k_sigma": "sliding_gaussian",
+    "ewma": "ewma",
+    "ema": "ewma",
+    "robust_mad": "robust_mad",
+    "mad": "robust_mad",
+    "quantile_pot": "quantile_pot",
+    "pot": "quantile_pot",
+    "spot": "quantile_pot",
+    "quantile": "quantile_pot",
+}
+
+
+def _quantile_sorted(sorted_vals: List[float], q: float) -> float:
+    """Linear-interpolated empirical quantile on a non-empty pre-sorted list."""
+    m = len(sorted_vals)
+    if m == 1:
+        return sorted_vals[0]
+    pos = q * (m - 1)
+    lo = int(pos)
+    hi = min(lo + 1, m - 1)
+    return sorted_vals[lo] + (pos - lo) * (sorted_vals[hi] - sorted_vals[lo])
+
+
+def _median_and_mad(values: List[float] | deque[float]) -> Tuple[float, float]:
+    """
+    Outlier-resistant location and Gaussian-consistent scale (Hampel, 1974):
+    returns (median, 1.4826 * MAD) over a bounded score buffer.
+    """
+    s = sorted(values)
+    m = len(s)
+    if m == 0:
+        return 0.0, 0.0
+    half = m >> 1
+    med = s[half] if (m & 1) else 0.5 * (s[half - 1] + s[half])
+    if m < 2:
+        return med, 0.0
+    devs = sorted(abs(v - med) for v in s)
+    mad = devs[half] if (m & 1) else 0.5 * (devs[half - 1] + devs[half])
+    return med, 1.4826 * mad
+
+
+def _pot_evt_threshold(
+    values: List[float] | deque[float],
+    k: float,
+    p0: float,
+    sd_floor: float,
+) -> float:
+    """
+    Distribution-free Peaks-Over-Threshold (POT) / Extreme Value Theory cutoff
+    (Pickands–Balkema–de Haan; Hosking & Wallis 1987 PWM GPD fit; Siffer et al. 2017):
+    fits a Generalized Pareto tail above empirical quantile u = Q_{p0}(S) and projects
+    the tail excess using sensitivity scale k without assuming symmetric normal scores.
+    """
+    s = sorted(values)
+    m = len(s)
+    if m == 0:
+        return k * sd_floor
+    q50 = _quantile_sorted(s, 0.50)
+    if m < 8:
+        return q50 + k * sd_floor
+
+    p0_clamped = min(max(p0, 0.65), 0.90)
+    u = _quantile_sorted(s, p0_clamped)
+    q85 = _quantile_sorted(s, 0.85)
+    # Upper-half Gaussian-consistent semi-spread (captures right-skew without assuming symmetry)
+    upper_spread = max((q85 - q50) / 1.0364, sd_floor)
+
+    exc = [v - u for v in s if v > u]
+    n_exc = len(exc)
+    if n_exc < 5:
+        return max(q50 + k * upper_spread, u + max(k - 0.8416, 0.5) * sd_floor)
+
+    alpha_0 = sum(exc) / n_exc
+    if alpha_0 <= 1e-5:
+        return max(q50 + k * upper_spread, u + max(k - 0.8416, 0.5) * sd_floor)
+
+    # First probability-weighted moment alpha_1 = E[Y * (1 - F(Y))] on sorted excesses
+    weighted_sum = 0.0
+    denom_n = float(n_exc - 1)
+    for idx, y_val in enumerate(exc):
+        weighted_sum += y_val * (n_exc - 1 - idx)
+    alpha_1 = weighted_sum / (n_exc * denom_n)
+
+    pwm_gap = max(alpha_0 - 2.0 * alpha_1, 1e-6)
+    xi_raw = 2.0 - alpha_0 / pwm_gap
+    shrink = n_exc / (n_exc + 20.0)
+    xi = max(-0.18, min(0.12, shrink * xi_raw))
+    beta = max((1.0 - xi) * alpha_0, 0.5582 * upper_spread)
+
+    # Calibrated tail-depth log_ratio = (k - z_{0.80}) / E[Z - z_{0.80} | Z > z_{0.80}]
+    # Matches k-sigma at xi=0 on Gaussian data while stretching/shrinking on skewed/Pareto tails
+    log_ratio = max((k - 0.8416) / 0.5582, 0.25)
+    if abs(xi) < 1e-3:
+        z_pot = u + beta * log_ratio
+    else:
+        z_pot = u + (beta / xi) * (math.exp(xi * log_ratio) - 1.0)
+    return float(z_pot)
+
+
 @dataclass
 class StepResult:
     index: int
@@ -423,6 +555,7 @@ class OnlineAnomalySystem:
         adwin_delta: Optional[float] = None,
         adaptive: Optional[bool] = None,
         drift_method: Optional[str] = None,
+        threshold_method: Optional[str] = None,
         cfg: Optional[Dict[str, Any]] = None,
     ):
         cfg = cfg if cfg is not None else load_config()
@@ -435,6 +568,12 @@ class OnlineAnomalySystem:
         self.drift_method = str(drift_method if drift_method is not None else a.get("method", "adwin")).lower()
         if self.drift_method == "none":
             self.adaptive = False
+        raw_tm = str(threshold_method if threshold_method is not None else t.get("method", "sliding_gaussian")).lower()
+        if raw_tm not in _THRESHOLD_METHOD_ALIASES:
+            raise ValueError(
+                f"Unknown threshold_method {raw_tm!r}. Choose from {list(THRESHOLD_METHODS.keys())}."
+            )
+        self.threshold_method = _THRESHOLD_METHOD_ALIASES[raw_tm]
         self.window_size = int(h["window_size"])
 
         self.hst_weight = float(s["hst_weight"])
@@ -445,6 +584,7 @@ class OnlineAnomalySystem:
         self.init_std_floor = float(t["init_score_std_floor"])
         self.score_std_floor = float(t["score_std_floor"])
         self.ema_alpha = float(t["baseline_ema_alpha"])
+        self.pot_tail_quantile = float(t.get("pot_tail_quantile", 0.80))
         self.baseline_std_floor = float(t["baseline_std_floor"])
         self.post_drift_min_scores = int(t["post_drift_min_scores"])
         self._streak_limit = int(t.get("streak_limit", 5))
@@ -486,14 +626,18 @@ class OnlineAnomalySystem:
         self.init_scores: List[float] = []
         self.init_values: List[float] = []
         score_win_len = max(int(t["score_window_min"]), self.window_size * 2)
+        pot_win_len = max(int(t.get("pot_window_min", 60)), score_win_len)
         value_win_len = max(int(t["value_window_min"]), self.window_size)
         self.score_window: deque[float] = deque(maxlen=score_win_len)
+        self.pot_window: deque[float] = deque(maxlen=pot_win_len)
         self.value_window: deque[float] = deque(maxlen=value_win_len)
         self.regime_window: deque[float] = deque(maxlen=max_w)
         self._score_stats = _OnlineWindowStats(score_win_len)
         self._value_stats = _OnlineWindowStats(value_win_len)
         self._regime_stats = _OnlineWindowStats(max_w)
 
+        self._ewma_mean: float = 0.0
+        self._ewma_var: float = self.init_std_floor ** 2
         self.baseline_mean: float = 0.0
         self.baseline_std: float = 1.0
         self._warmup_std: float = 1.0
@@ -523,21 +667,61 @@ class OnlineAnomalySystem:
             return max(local_std, 0.55 * regime_std, floor)
         return max(local_std, floor)
 
+    def _record_normal_score(self, score: float) -> None:
+        self.score_window.append(score)
+        self._score_stats.append(score)
+        self.pot_window.append(score)
+        if self.threshold is not None:
+            sd_cur = max(math.sqrt(max(self._ewma_var, 0.0)), self.score_std_floor)
+            diff = score - self._ewma_mean
+            # Asymmetric EWMA rates: steady location (0.5 * alpha) + responsive variance (alpha)
+            diff_w = max(-2.5 * sd_cur, min(2.0 * sd_cur, diff))
+            alpha_m = 0.5 * self.ema_alpha
+            self._ewma_mean += alpha_m * diff_w
+            self._ewma_var = (1.0 - self.ema_alpha) * (self._ewma_var + self.ema_alpha * diff_w * diff_w)
+
     def _update_threshold(self, scores: Optional[List[float]] = None) -> None:
-        if scores is not None:
-            mu_s = float(np.mean(scores))
-            sd_s = float(np.std(scores))
-        else:
-            mu_s = self._score_stats.mean
-            sd_s = self._score_stats.std
         sd_floor = max(
             self.score_std_floor,
             0.95 * self._warmup_score_std if self._warmup_std > 6.0 else 0.0,
         )
-        sd_s = max(sd_s, sd_floor)
-        thr = float(np.clip(mu_s + self.k * sd_s, self.thr_min, self.thr_max))
+
+        if self.threshold_method == "ewma":
+            if scores is not None:
+                mu_s = sum(scores) / len(scores)
+                var_s = sum((sv - mu_s) ** 2 for sv in scores) / len(scores)
+                self._ewma_mean = float(mu_s)
+                self._ewma_var = float(max(var_s, sd_floor ** 2))
+            else:
+                mu_s = self._ewma_mean
+            sd_s = max(math.sqrt(max(self._ewma_var, 0.0)), sd_floor)
+            raw_thr = mu_s + self.k * sd_s
+        elif self.threshold_method == "robust_mad":
+            buf = scores if scores is not None else self.score_window
+            med_s, mad_sigma = _median_and_mad(buf)
+            raw_thr = med_s + self.k * max(mad_sigma, sd_floor)
+        elif self.threshold_method == "quantile_pot":
+            if scores is not None:
+                self.pot_window.clear()
+                self.pot_window.extend(scores)
+                buf_pot: List[float] | deque[float] = scores
+            else:
+                buf_pot = self.pot_window
+            raw_thr = _pot_evt_threshold(buf_pot, self.k, self.pot_tail_quantile, sd_floor)
+        else:
+            if scores is not None:
+                mu_s = float(np.mean(scores))
+                sd_s = float(np.std(scores))
+            else:
+                mu_s = self._score_stats.mean
+                sd_s = self._score_stats.std
+            sd_s = max(sd_s, sd_floor)
+            raw_thr = mu_s + self.k * sd_s
+
+        thr = float(np.clip(raw_thr, self.thr_min, self.thr_max))
         if self._warmup_std > 6.0 and self._warmup_threshold is not None:
-            thr = max(thr, self._warmup_threshold)
+            floor_mult = 1.0 if self.threshold_method == "sliding_gaussian" else 0.92
+            thr = max(thr, floor_mult * self._warmup_threshold)
         self.threshold = thr
 
     def _set_initial_threshold(self) -> None:
@@ -566,13 +750,39 @@ class OnlineAnomalySystem:
         mu = float(arr.mean())
         sigma = max(float(arr.std()), self.init_std_floor)
         self._warmup_score_std = sigma
-        self.threshold = float(np.clip(mu + self.k * sigma, self.thr_min, self.thr_max))
+
+        # Seed EWMA state across calibrated warm-up scores (preserving warm-up baseline & spread floor)
+        ew_m = float(mu)
+        ew_v = float(sigma ** 2)
+        alpha_m = 0.5 * self.ema_alpha
+        for sv in calibrated_scores:
+            diff = float(sv) - ew_m
+            ew_m += alpha_m * diff
+            ew_v = (1.0 - self.ema_alpha) * (ew_v + self.ema_alpha * diff * diff)
+        ew_m = max(ew_m, 0.92 * float(mu))
+        ew_v = max(ew_v, (0.90 * sigma) ** 2)
+        self._ewma_mean = ew_m
+        self._ewma_var = ew_v
+
+        if self.threshold_method == "ewma":
+            raw_init = ew_m + self.k * max(math.sqrt(ew_v), self.init_std_floor)
+        elif self.threshold_method == "robust_mad":
+            med0, mad0 = _median_and_mad(calibrated_scores)
+            raw_init = med0 + self.k * max(mad0, self.init_std_floor)
+        elif self.threshold_method == "quantile_pot":
+            raw_init = _pot_evt_threshold(calibrated_scores, self.k, self.pot_tail_quantile, self.init_std_floor)
+        else:
+            raw_init = mu + self.k * sigma
+
+        self.threshold = float(np.clip(raw_init, self.thr_min, self.thr_max))
         self._warmup_threshold = self.threshold
         self.score_window.clear()
         self._score_stats.clear()
+        self.pot_window.clear()
         tail = calibrated_scores[-self.score_window.maxlen :]
         self.score_window.extend(tail)
         self._score_stats.extend(tail)
+        self.pot_window.extend(calibrated_scores[-self.pot_window.maxlen :])
 
     def step(self, x: Dict[str, float], timestamp: str | float | None = None) -> dict:
         t0 = time.perf_counter()
@@ -597,6 +807,7 @@ class OnlineAnomalySystem:
             self.init_scores.append(score)
             self.score_window.append(score)
             self._score_stats.append(score)
+            self.pot_window.append(score)
             self.hst.learn_one(features)
             self.step_count += 1
             if len(self.init_scores) >= self.warmup:
@@ -651,7 +862,7 @@ class OnlineAnomalySystem:
         if drift and self.adaptive:
             recent_vals = list(self.adwin.window)
             if len(recent_vals) >= 3:
-                self.baseline_mean = float(np.mean(recent_vals))
+                self.baseline_mean = float(sum(recent_vals) / len(recent_vals))
                 self.value_window.clear()
                 self._value_stats.clear()
                 self.value_window.extend(recent_vals)
@@ -660,6 +871,7 @@ class OnlineAnomalySystem:
             adapted_score = self._compute_composite_score(val, hst_score)
             self.score_window.append(adapted_score)
             self._score_stats.append(adapted_score)
+            self.pot_window.append(adapted_score)
             recent_scores = list(self.score_window)[-max(self.post_drift_min_scores, len(recent_vals)) :]
             if recent_scores:
                 self._update_threshold(recent_scores)
@@ -668,10 +880,9 @@ class OnlineAnomalySystem:
         if not alarm:
             self.value_window.append(val)
             self._value_stats.append(val)
-            self.score_window.append(score)
-            self._score_stats.append(score)
+            self._record_normal_score(score)
             if self.adaptive and len(self.adwin.window) >= self.min_values_for_z:
-                self.baseline_mean = float(np.mean(self.adwin.window))
+                self.baseline_mean = float(sum(self.adwin.window) / len(self.adwin.window))
                 self.baseline_std = self._effective_std()
                 self._update_threshold()
 
@@ -984,3 +1195,66 @@ def evaluate_predictions(
         "Latency (ms)": round(float(latency_ms), 3),
         "Memory (KB)": mem_kb,
     }
+
+
+def _eval_single_combination(args: Tuple[Any, ...]) -> Dict[str, Any]:
+    """Worker helper for evaluating one (drift_method, threshold_method) pair."""
+    dm, tm, values, y_true, warmup, k_sigma, adwin_delta, cfg = args
+    det = OnlineAnomalySystem(
+        warmup=warmup,
+        k_sigma=k_sigma,
+        adwin_delta=adwin_delta,
+        adaptive=(dm != "none"),
+        drift_method=dm,
+        threshold_method=tm,
+        cfg=cfg,
+    )
+    n = len(values)
+    preds = np.empty(n, dtype=bool)
+    drifts = 0
+    t0 = time.perf_counter()
+    for i, v in enumerate(values):
+        out = det.step({"value": float(v)})
+        preds[i] = bool(out["alarm"])
+        if out["drift"]:
+            drifts += 1
+    lat = (time.perf_counter() - t0) * 1000.0 / max(n, 1)
+    metrics = evaluate_predictions(preds, y_true, lat, det)
+    return {
+        "drift_key": dm,
+        "Drift Monitor": DRIFT_METHODS[dm],
+        "threshold_key": tm,
+        "Threshold Technique": THRESHOLD_METHODS[tm],
+        "Combination": f"{DRIFT_METHODS[dm]} + {THRESHOLD_METHODS[tm]}",
+        "Drift Adaptations": drifts,
+        **metrics,
+    }
+
+
+def evaluate_combination_matrix(
+    values: np.ndarray,
+    y_true: np.ndarray,
+    warmup: int,
+    k_sigma: float,
+    adwin_delta: float,
+    cfg: Optional[Dict[str, Any]] = None,
+    parallel: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Evaluate the full Cartesian grid of Drift Monitors × Threshold Updation Techniques.
+    Uses process-level parallelism on long streams (N >= 2,000) for snappy benchmarking.
+    """
+    vals_arr = np.asarray(values, dtype=float)
+    y_arr = np.asarray(y_true, dtype=int)
+    tasks = [
+        (dm, tm, vals_arr, y_arr, warmup, k_sigma, adwin_delta, cfg)
+        for dm in DRIFT_METHODS
+        for tm in THRESHOLD_METHODS
+    ]
+    if parallel and len(vals_arr) >= 2000 and "fork" in mp.get_all_start_methods():
+        try:
+            with ProcessPoolExecutor(mp_context=mp.get_context("fork")) as pool:
+                return list(pool.map(_eval_single_combination, tasks))
+        except Exception:
+            pass
+    return [_eval_single_combination(task) for task in tasks]

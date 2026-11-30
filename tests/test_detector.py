@@ -10,12 +10,15 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from src.detector import (
+    DRIFT_METHODS,
+    THRESHOLD_METHODS,
     NativeADWIN,
     NativeKSWIN,
     NativePageHinkley,
     OnlineAnomalySystem,
     StaticBaselineDetector,
     compute_nab_score,
+    evaluate_combination_matrix,
     evaluate_predictions,
 )
 
@@ -128,3 +131,59 @@ def test_nab_ambient_adaptive_outperforms_static():
     assert m_adap["False Alarms"] < m_stat["False Alarms"]
     assert m_adap["F1 Score"] > m_stat["F1 Score"]
     assert m_adap["NAB Score"] > m_stat["NAB Score"]
+
+
+def test_all_threshold_methods_on_normal_and_spike_fixtures():
+    """Verify every threshold updation technique has 0 FPs on normal.csv and catches t=30 in anomaly.csv."""
+    df_norm = pd.read_csv(DATA_DIR / "normal.csv")
+    df_anom = pd.read_csv(DATA_DIR / "anomaly.csv")
+
+    for tm in THRESHOLD_METHODS:
+        det_norm = OnlineAnomalySystem(warmup=20, k_sigma=3.0, threshold_method=tm)
+        norm_alarms = [
+            int(row["timestamp"])
+            for _, row in df_norm.iterrows()
+            if det_norm.step({"value": float(row["value"])})["alarm"]
+        ]
+        assert len(norm_alarms) == 0, f"{tm} raised unexpected alarms on normal.csv: {norm_alarms}"
+
+        det_anom = OnlineAnomalySystem(warmup=20, k_sigma=3.0, threshold_method=tm)
+        anom_alarms = [
+            int(row["timestamp"])
+            for _, row in df_anom.iterrows()
+            if det_anom.step({"value": float(row["value"])})["alarm"]
+        ]
+        assert anom_alarms == [30], f"{tm} expected [30] on anomaly.csv, got {anom_alarms}"
+
+
+def test_combination_matrix_evaluates_all_pairs():
+    """Verify evaluate_combination_matrix covers the full Drift × Threshold grid."""
+    rng = np.random.default_rng(7)
+    n = 180
+    t = np.arange(n)
+    vals = 24.0 + 0.12 * np.sin(2 * np.pi * t / 30.0) + rng.normal(0.0, 0.22, size=n)
+    labels = np.zeros(n, dtype=int)
+    vals[55] += 4.2
+    labels[55] = 1
+    vals[95:] += 3.0
+    vals[145] += 4.2
+    labels[145] = 1
+
+    rows = evaluate_combination_matrix(
+        values=vals,
+        y_true=labels,
+        warmup=35,
+        k_sigma=3.5,
+        adwin_delta=0.002,
+        parallel=False,
+    )
+    assert len(rows) == len(DRIFT_METHODS) * len(THRESHOLD_METHODS) == 16
+
+    seen = {(r["drift_key"], r["threshold_key"]) for r in rows}
+    expected = {(dm, tm) for dm in DRIFT_METHODS for tm in THRESHOLD_METHODS}
+    assert seen == expected
+
+    # Adaptive ADWIN combinations should produce far fewer false alarms than No-Drift combinations
+    adwin_fps = [r["False Alarms"] for r in rows if r["drift_key"] == "adwin"]
+    nodrift_fps = [r["False Alarms"] for r in rows if r["drift_key"] == "none"]
+    assert max(adwin_fps) < min(nodrift_fps)
